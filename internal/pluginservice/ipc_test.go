@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -36,6 +37,91 @@ func ipcService(t *testing.T, id string, permissions ...string) *Service {
 	s := New(id, cfg, nil, permissions)
 	t.Cleanup(s.Close)
 	return s
+}
+
+func TestIPCCallsReadWriteClose(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket test")
+	}
+	dir := ipcTempDir(t)
+	sock := filepath.Join(dir, "discord-ipc-0")
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	release := make(chan struct{})
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 5)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			serverDone <- err
+			return
+		}
+		if string(buf) != "hello" {
+			serverDone <- errors.New("unexpected request: " + string(buf))
+			return
+		}
+		if _, err := conn.Write([]byte("world")); err != nil {
+			serverDone <- err
+			return
+		}
+		<-release
+		serverDone <- nil
+	}()
+
+	s := ipcService(t, "test", "ipc:$TMPDIR/discord-ipc-*")
+
+	h := call(t, s, "ipc.connect", args{"path": "$TMPDIR/discord-ipc-0"}).(args)
+	if h["pid"] != os.Getpid() {
+		t.Fatalf("connect pid = %v, want %d", h["pid"], os.Getpid())
+	}
+	if h["id"] == nil {
+		t.Fatal("connect returned no id")
+	}
+	id := h["id"]
+	if got := call(t, s, "ipc.write", args{"id": id, "data": "aGVsbG8="}); got != true {
+		t.Fatalf("write = %v, want true", got)
+	}
+	read := call(t, s, "ipc.read", args{"id": id, "max_bytes": 16, "timeout_ms": 1000}).(args)
+	if string(read["data"].([]byte)) != "world" || read["eof"] != false {
+		t.Fatalf("read = %#v", read)
+	}
+
+	start := time.Now()
+	empty := call(t, s, "ipc.read", args{"id": id, "max_bytes": 16, "timeout_ms": 50}).(args)
+	if len(empty["data"].([]byte)) != 0 || empty["eof"] != false {
+		t.Fatalf("timeout read = %#v", empty)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("timeout read took %s", time.Since(start))
+	}
+
+	close(release)
+	if err := <-serverDone; err != nil {
+		t.Fatal(err)
+	}
+	eof := call(t, s, "ipc.read", args{"id": id, "max_bytes": 16, "timeout_ms": 1000}).(args)
+	if len(eof["data"].([]byte)) != 0 || eof["eof"] != true {
+		t.Fatalf("eof read = %#v", eof)
+	}
+
+	callError(t, s, "ipc.read", args{"id": id, "max_bytes": maxIPCBytes + 1})
+	callError(t, s, "ipc.read", args{"id": id, "timeout_ms": 5001})
+	callError(t, s, "ipc.write", args{"id": id, "data": make([]byte, maxIPCBytes+1)})
+	if got := call(t, s, "ipc.close", args{"id": id}); got != true {
+		t.Fatalf("close = %v, want true", got)
+	}
+	if err := callError(t, s, "ipc.read", args{"id": id}); !strings.Contains(err, "unknown") {
+		t.Fatal(err)
+	}
 }
 
 func TestIPCPermissionsAndForbiddenEndpoints(t *testing.T) {
@@ -160,8 +246,53 @@ func TestIPCConnectionLimitAndServiceClose(t *testing.T) {
 	}
 }
 
+func TestIPCReadHonorsCancellation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket test")
+	}
+	dir := ipcTempDir(t)
+	sock := filepath.Join(dir, "discord.sock")
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	peerDone := make(chan struct{})
+	defer close(peerDone)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		<-peerDone
+	}()
+
+	s := ipcService(t, "test", "ipc:$TMPDIR/discord.sock")
+	h := call(t, s, "ipc.connect", args{"path": "$TMPDIR/discord.sock"}).(args)
+	id := h["id"]
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		params, _ := json.Marshal(args{"id": id, "max_bytes": 16, "timeout_ms": 5000})
+		_, err := s.Call(ctx, "ipc.read", params)
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("read error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ipc.read did not return after cancellation")
+	}
+}
+
 func TestIPCTimeoutValidation(t *testing.T) {
-	if got, err := ipcTimeout(0, requestTimeout); err != nil || got != requestTimeout {
+	if got, err := ipcTimeout(0, defaultIPCReadWait); err != nil || got != defaultIPCReadWait {
 		t.Fatalf("default timeout = %v, %v", got, err)
 	}
 	if got, err := ipcTimeout(50, requestTimeout); err != nil || got != 50*time.Millisecond {
@@ -247,6 +378,41 @@ func TestIPCReleaseClosesConnections(t *testing.T) {
 	}
 }
 
+type partialIPCConn struct {
+	closed bool
+}
+
+func (c *partialIPCConn) Read([]byte) (int, error) { return 0, io.EOF }
+func (c *partialIPCConn) Write(p []byte) (int, error) {
+	if len(p) > 1 {
+		return 1, errors.New("write failed after one byte")
+	}
+	return len(p), nil
+}
+func (c *partialIPCConn) SetDeadline(time.Time) error { return nil }
+func (c *partialIPCConn) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestIPCWritePartialFailureDropsConnection(t *testing.T) {
+	s := New("test", nil, nil, nil)
+	t.Cleanup(s.Close)
+	conn := &partialIPCConn{}
+	s.mu.Lock()
+	s.ipcs[1] = conn
+	s.mu.Unlock()
+	if err := callError(t, s, "ipc.write", args{"id": 1, "data": "aGVsbG8="}); !strings.Contains(err, "write failed") {
+		t.Fatal(err)
+	}
+	if !conn.closed {
+		t.Fatal("partial write left the connection open")
+	}
+	if err := callError(t, s, "ipc.read", args{"id": 1}); !strings.Contains(err, "unknown") {
+		t.Fatal(err)
+	}
+}
+
 func TestIPCRejectsWritableParentDirectory(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix socket test")
@@ -275,6 +441,9 @@ func TestIPCMalformedParameters(t *testing.T) {
 	s := testService(t, "test", nil, nil)
 	if _, err := s.Call(t.Context(), "ipc.connect", json.RawMessage(`{`)); err == nil {
 		t.Fatal("malformed ipc.connect accepted")
+	}
+	if _, err := s.Call(t.Context(), "ipc.read", json.RawMessage(`{"id":1,"data":"!!!invalid-base64"}`)); err == nil {
+		t.Fatal("malformed base64 accepted")
 	}
 	if err := callError(t, s, "ipc.other", args{}); !strings.Contains(err, "unknown ipc method") {
 		t.Fatal(err)
